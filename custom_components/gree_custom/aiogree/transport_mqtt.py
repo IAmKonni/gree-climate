@@ -259,6 +259,7 @@ class GreeMqttTransport(GreeBaseTransport):
         try:
             await self._close_link()
 
+            warned = False
             while True:
                 delay = max(self._reconnect_delay, _RECONNECT_DELAY_MIN)
                 self._reconnect_delay = min(delay * 2, _RECONNECT_DELAY_MAX)
@@ -267,11 +268,13 @@ class GreeMqttTransport(GreeBaseTransport):
                     await self._reopen_link()
                 except Exception as err:  # noqa: BLE001
                     await self._close_link()
-                    # One warning when the wait reaches its maximum, so a user
-                    # sees why the devices stay unavailable.
-                    reached_max = delay < _RECONNECT_DELAY_MAX <= self._reconnect_delay
+                    # One warning once the wait is at its maximum, so a user
+                    # sees why the devices stay unavailable. The wait may
+                    # already be there from earlier drops.
+                    warn = not warned and self._reconnect_delay >= _RECONNECT_DELAY_MAX
+                    warned = warned or warn
                     _LOGGER.log(
-                        logging.WARNING if reached_max else logging.DEBUG,
+                        logging.WARNING if warn else logging.DEBUG,
                         "Reconnect to the MQTT broker %s failed, next try in "
                         "%.0f s: %s",
                         self._region.value,

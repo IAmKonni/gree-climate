@@ -1204,3 +1204,71 @@ async def test_a_reconnect_that_keeps_failing_warns_once(
     ]
     assert len(warnings) == 1
     assert "Bad user name or password" in warnings[0]
+
+
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_a_reconnect_warns_when_the_wait_is_already_at_its_maximum(
+    transport: GreeMqttTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    gree_logs: RecordingHandler,
+) -> None:
+    """Earlier drops with no response leave the wait at its maximum."""
+    await add(transport)
+
+    class RefusingClient(FakeMqttClient):
+        """Refuses every connect, as a broker with a stale token."""
+
+        @override
+        async def __aenter__(self) -> Self:
+            raise MqttError("Bad user name or password")
+
+    monkeypatch.setattr(transport_mqtt.aiomqtt, "Client", RefusingClient)
+    transport._reconnect_delay = transport_mqtt._RECONNECT_DELAY_MAX  # noqa: SLF001
+    broker().drop()
+    await asyncio.sleep(0.2)
+
+    warnings = [
+        record.getMessage()
+        for record in gree_logs.records
+        if record.levelno == logging.WARNING and "failed" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+
+
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_a_link_that_breaks_while_it_subscribes_again_reconnects(
+    transport: GreeMqttTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reconnect must not stop on a link that is already gone again."""
+    await add(transport)
+    breaks = 1
+
+    class BreakingClient(FakeMqttClient):
+        """Loses the link during the first subscribe after the outage."""
+
+        @override
+        async def subscribe(self, topic: str, qos: int = 0) -> None:
+            nonlocal breaks
+            await super().subscribe(topic, qos)
+            if breaks:
+                breaks -= 1
+                self.drop()
+                # Let the receive loop see the lost link.
+                await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(transport_mqtt.aiomqtt, "Client", BreakingClient)
+    broker().drop()
+    await asyncio.sleep(0.2)
+
+    assert len(FakeMqttClient.instances) == 3
+    assert FakeMqttClient.instances[1].exited
+    assert broker().subscriptions == [
+        f"response/{MAC}/#",
+        f"status/{MAC}/#",
+        f"connect/{MAC}",
+    ]
+
+    task = asyncio.ensure_future(transport.request(MAC, '{"t":"status"}'))
+    await settle()
+    broker().deliver(f"response/{MAC}", '{"t":"dat"}')
+    assert await task == '{"t":"dat"}'
