@@ -46,8 +46,10 @@ _COPY_WINDOW = 2.0
 # section Cloud.
 _SETTLE_DELAY = 0.8
 # After the connection to the broker is lost, the transport waits this many
-# seconds before it tries again. The wait doubles after each failed try, up to
-# _RECONNECT_DELAY_MAX.
+# seconds before it tries again. The wait doubles after each try, up to
+# _RECONNECT_DELAY_MAX, also after a try that connected: a broker may accept
+# the connect and drop the link at once. Only a response to a request sets the
+# wait back to _RECONNECT_DELAY_MIN.
 _RECONNECT_DELAY_MIN = 1.0
 _RECONNECT_DELAY_MAX = 60.0
 
@@ -117,6 +119,8 @@ class GreeMqttTransport(GreeBaseTransport):
         self._receive_task: asyncio.Task | None = None
         # Runs while the link is down, until a new link is up.
         self._reconnect_task: asyncio.Task[None] | None = None
+        # The wait before the next reconnect try. 0 means _RECONNECT_DELAY_MIN.
+        self._reconnect_delay = 0.0
 
         # One lock and one pending request per controller MAC, in lowercase.
         # Requests to different controllers run in parallel. Requests to one
@@ -183,7 +187,9 @@ class GreeMqttTransport(GreeBaseTransport):
             self._receive_task.remove_done_callback(self._receive_task_done)
             self._receive_task.cancel()
 
-            with contextlib.suppress(asyncio.CancelledError):
+            # The loop may already have ended with the error of the lost
+            # link. Its result is not needed.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._receive_task
 
             self._receive_task = None
@@ -220,6 +226,7 @@ class GreeMqttTransport(GreeBaseTransport):
             pending.cancel_settle_timer()
         self._pending.clear()
         self._recent_replies.clear()
+        self._reconnect_delay = 0.0
 
         _LOGGER.debug("Disconnected from MQTT broker")
 
@@ -252,21 +259,25 @@ class GreeMqttTransport(GreeBaseTransport):
         try:
             await self._close_link()
 
-            delay = _RECONNECT_DELAY_MIN
             while True:
+                delay = max(self._reconnect_delay, _RECONNECT_DELAY_MIN)
+                self._reconnect_delay = min(delay * 2, _RECONNECT_DELAY_MAX)
                 await asyncio.sleep(delay)
                 try:
                     await self._reopen_link()
                 except Exception as err:  # noqa: BLE001
                     await self._close_link()
-                    _LOGGER.debug(
+                    # One warning when the wait reaches its maximum, so a user
+                    # sees why the devices stay unavailable.
+                    reached_max = delay < _RECONNECT_DELAY_MAX <= self._reconnect_delay
+                    _LOGGER.log(
+                        logging.WARNING if reached_max else logging.DEBUG,
                         "Reconnect to the MQTT broker %s failed, next try in "
                         "%.0f s: %s",
                         self._region.value,
-                        min(delay * 2, _RECONNECT_DELAY_MAX),
+                        self._reconnect_delay,
                         err,
                     )
-                    delay = min(delay * 2, _RECONNECT_DELAY_MAX)
                     continue
 
                 _LOGGER.warning("Reconnected to the MQTT broker %s", self._region.value)
@@ -518,6 +529,8 @@ class GreeMqttTransport(GreeBaseTransport):
             return
 
         pending.future.set_result(payload)
+        # A response shows that the link works.
+        self._reconnect_delay = 0.0
 
         pack = _reply_pack(payload)
         if pack is not None:

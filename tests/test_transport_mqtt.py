@@ -13,6 +13,7 @@ does with a status the device pushes on its own.
 import asyncio
 from collections.abc import AsyncIterator, Callable
 import json
+import logging
 from typing import Any, Self, override
 
 from aiogree import transport_mqtt
@@ -1129,3 +1130,77 @@ async def test_the_last_device_can_go_while_the_link_is_down(
     assert len(FakeMqttClient.instances) == 1
     with pytest.raises(GreeRuntimeError, match="Transport not connected"):
         await transport.request(MAC, '{"t":"status"}')
+
+
+async def test_the_reconnect_wait_grows_when_the_link_drops_at_once(
+    transport: GreeMqttTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A broker that accepts and drops at once must not get a connect each second.
+
+    Only a response shows that the link works and sets the wait back.
+    """
+    monkeypatch.setattr(transport_mqtt, "_RECONNECT_DELAY_MIN", 0.01)
+    monkeypatch.setattr(transport_mqtt, "_RECONNECT_DELAY_MAX", 1.0)
+    await add(transport)
+
+    waits = []
+    for _ in range(3):
+        broker().drop()
+        await settle()
+        waits.append(transport._reconnect_delay)  # noqa: SLF001
+
+    assert waits == [0.02, 0.04, 0.08]
+
+    task = asyncio.ensure_future(transport.request(MAC, '{"t":"status"}'))
+    await settle()
+    broker().deliver(f"response/{MAC}", '{"t":"dat"}')
+    await task
+
+    assert transport._reconnect_delay == 0.0  # noqa: SLF001
+
+
+async def test_a_disconnect_right_after_the_link_broke_closes_the_client(
+    transport: GreeMqttTransport,
+) -> None:
+    """The error of the ended receive loop must not leave disconnect()."""
+    await add(transport)
+    client = broker()
+
+    client.drop()
+    # One turn of the loop: the receive loop ends, its done callback has not run.
+    await asyncio.sleep(0)
+    assert transport._receive_task is not None  # noqa: SLF001
+    assert transport._receive_task.done()  # noqa: SLF001
+
+    await transport.disconnect()
+
+    assert client.exited
+
+
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_a_reconnect_that_keeps_failing_warns_once(
+    transport: GreeMqttTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    gree_logs: RecordingHandler,
+) -> None:
+    """A refused token must show up in the log, not only at debug level."""
+    await add(transport)
+
+    class RefusingClient(FakeMqttClient):
+        """Refuses every connect, as a broker with a stale token."""
+
+        @override
+        async def __aenter__(self) -> Self:
+            raise MqttError("Bad user name or password")
+
+    monkeypatch.setattr(transport_mqtt.aiomqtt, "Client", RefusingClient)
+    broker().drop()
+    await asyncio.sleep(0.2)
+
+    warnings = [
+        record.getMessage()
+        for record in gree_logs.records
+        if record.levelno == logging.WARNING and "failed" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "Bad user name or password" in warnings[0]
