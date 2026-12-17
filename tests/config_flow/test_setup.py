@@ -13,6 +13,7 @@ import logging
 from aiomqtt.exceptions import MqttConnectError, MqttError
 import pytest
 
+from custom_components.gree_custom.aiogree import transport_mqtt
 from custom_components.gree_custom.config_schema import CONFIG_SCHEMA
 from custom_components.gree_custom.const import (
     CONF_CLOUD,
@@ -54,7 +55,7 @@ from tests.config_flow.conftest import (
 from tests.conftest import RecordingHandler
 from tests.fakes.cloud import TOKEN, USER_ID
 from tests.fakes.device import FakeGreeDevice
-from tests.fakes.mqtt import connack_reason
+from tests.fakes.mqtt import BrokerClient, connack_reason
 
 # A unit that only the YAML knows.
 MAC_D = "c03937d40004"
@@ -404,3 +405,35 @@ def test_which_connect_errors_are_about_the_token(rc: object, refused: bool) -> 
     """The MQTT 3.1.1 codes 4 and 5 and the MQTT 5 codes 134 and 135."""
     assert is_mqtt_auth_refusal(MqttConnectError(rc)) is refused
     assert not is_mqtt_auth_refusal(MqttError("lost connection"))
+
+
+async def test_a_lost_mqtt_link_during_setup_retries_the_setup(
+    hass: HomeAssistant,
+    gree: GreeEnv,
+    cloud_entry: ConfigEntry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cloud device must not be left out until a manual reload.
+
+    The bind works, then the link drops at the first request after it.
+    """
+    publish = BrokerClient.publish
+    requests = 0
+
+    async def drop_after_the_bind(
+        self: BrokerClient, topic: str, payload: str, qos: int = 0
+    ) -> None:
+        nonlocal requests
+        requests += 1
+        if requests == 2:
+            self.drop()
+            return
+        await publish(self, topic, payload, qos)
+
+    monkeypatch.setattr(transport_mqtt, "_RECONNECT_DELAY_MIN", 60.0)
+    monkeypatch.setattr(BrokerClient, "publish", drop_after_the_bind)
+    await hass.config_entries.async_reload(cloud_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert cloud_entry.state is ConfigEntryState.SETUP_RETRY
+    assert not gree.open_mqtt()
