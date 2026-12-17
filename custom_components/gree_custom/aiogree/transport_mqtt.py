@@ -239,7 +239,10 @@ class GreeMqttTransport(GreeBaseTransport):
         again. See docs/protocol.md, section Cloud.
         """
         self._link_up = False
-        _LOGGER.warning(
+        # A link that breaks again during a reconnect is part of the same
+        # outage, so it gets no new warning.
+        _LOGGER.log(
+            logging.WARNING if self._reconnect_task is None else logging.DEBUG,
             "Lost the connection to the MQTT broker %s, reconnecting",
             self._region.value,
         )

@@ -1237,7 +1237,9 @@ async def test_a_reconnect_warns_when_the_wait_is_already_at_its_maximum(
 
 @pytest.mark.usefixtures("fast_reconnect")
 async def test_a_link_that_breaks_while_it_subscribes_again_reconnects(
-    transport: GreeMqttTransport, monkeypatch: pytest.MonkeyPatch
+    transport: GreeMqttTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    gree_logs: RecordingHandler,
 ) -> None:
     """The reconnect must not stop on a link that is already gone again."""
     await add(transport)
@@ -1272,3 +1274,12 @@ async def test_a_link_that_breaks_while_it_subscribes_again_reconnects(
     await settle()
     broker().deliver(f"response/{MAC}", '{"t":"dat"}')
     assert await task == '{"t":"dat"}'
+
+    # The second break is part of the same outage.
+    lost = [
+        record
+        for record in gree_logs.records
+        if record.levelno == logging.WARNING
+        and "Lost the connection" in record.getMessage()
+    ]
+    assert len(lost) == 1
