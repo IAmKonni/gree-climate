@@ -46,6 +46,7 @@ from tests.config_flow.conftest import (
     MAC_B,
     MAC_C,
     GreeEnv,
+    add_entry,
     binds,
     registry_device,
     start_reconfigure,
@@ -410,30 +411,38 @@ def test_which_connect_errors_are_about_the_token(rc: object, refused: bool) -> 
 async def test_a_lost_mqtt_link_during_setup_retries_the_setup(
     hass: HomeAssistant,
     gree: GreeEnv,
-    cloud_entry: ConfigEntry,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A cloud device must not be left out until a manual reload.
 
-    The bind works, then the link drops at the first request after it.
+    B is set up, then the link drops at the first request after the bind of
+    C. B unbinds before the transport closes, so the retry logs no errors
+    from its shutdown.
     """
+    entry = await add_entry(hass, ["cloud"], [MAC_B, MAC_C])
     publish = BrokerClient.publish
-    requests = 0
+    requests_c = 0
 
-    async def drop_after_the_bind(
+    async def drop_after_the_bind_of_c(
         self: BrokerClient, topic: str, payload: str, qos: int = 0
     ) -> None:
-        nonlocal requests
-        requests += 1
-        if requests == 2:
-            self.drop()
-            return
+        nonlocal requests_c
+        if topic == f"request/{MAC_C}":
+            requests_c += 1
+            if requests_c == 2:
+                self.drop()
+                return
         await publish(self, topic, payload, qos)
 
     monkeypatch.setattr(transport_mqtt, "_RECONNECT_DELAY_MIN", 60.0)
-    monkeypatch.setattr(BrokerClient, "publish", drop_after_the_bind)
-    await hass.config_entries.async_reload(cloud_entry.entry_id)
+    monkeypatch.setattr(BrokerClient, "publish", drop_after_the_bind_of_c)
+    caplog.clear()
+    await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
 
-    assert cloud_entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert requests_c == 2
     assert not gree.open_mqtt()
+    assert "never retrieved" not in caplog.text
+    assert "GreeBindingError" not in caplog.text
