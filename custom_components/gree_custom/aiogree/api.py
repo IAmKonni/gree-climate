@@ -110,6 +110,11 @@ class GreeProp(StrEnum):
     SENSOR_COMPRESSOR_TEMPERATURE = "CompressorTem"
     SENSOR_INDOOR_COIL_TEMPERATURE = "InEvaTem"
     SENSOR_OUTDOOR_COIL_TEMPERATURE = "OutEvaTem"
+    # cumulative energy consumption in tenths of a kWh (not available on all units)
+    SENSOR_ENERGY_TOTAL = "ElcAll"
+    # energy metering enabled flag (1 when the unit has an energy counter; some
+    # units answer ElcEn=1 in polls and send ElcAll only in MQTT status pushes)
+    SENSOR_ENERGY_ENABLED = "ElcEn"
 
     # If set to 0 the unit will beep on every command
     BEEPER = "Buzzer_ON_OFF"
@@ -196,7 +201,6 @@ class OtherProps(StrEnum):
     UNKN_ElcDatDte = "ElcDatDte"
     UNKN_ElcDatHor = "ElcDatHor"
     UNKN_ElcDatMth = "ElcDatMth"
-    UNKN_ElcEn = "ElcEn"
     UNKN_ElcErg = "ElcErg"
     UNKN_ElcGear = "ElcGear"
     UNKN_ElcOnKwh = "ElcOnKwh"
@@ -552,8 +556,12 @@ ZONE_CONTROLLER_FAN_TURBO = 6
 # Added to the raw value of a target temperature column to get degrees
 # Celsius. StTem, the target temperature of a zone, is degrees Celsius minus 16.
 TARGET_TEMPERATURE_OFFSETS: dict[GreeProp, int] = {GreeProp.TARGET_TEMPERATURE_2: 16}
-# The value the Gree app writes to turn Quiet on. Many units ignore 1.
+# The value the Gree app writes to turn Quiet on. On some units Quiet 1 does
+# not make the unit quiet (issue #491).
 QUIET_ON = 2
+# Some units never answer a command with Quiet 2, but take 1 (issue 633).
+# GreeDevice tries this value once when Quiet 2 gets no answer.
+QUIET_ON_FALLBACK = 1
 
 
 class GreeCommand(StrEnum):
@@ -657,6 +665,7 @@ async def gree_get_response(
     max_attempts: int | None = None,
     timeout: float | None = None,
     mac_device: str | None = None,
+    quiet: bool = False,
 ) -> dict:
     """Send a request to the device and return the decoded response.
 
@@ -668,6 +677,8 @@ async def gree_get_response(
         max_attempts: Attempts for this request instead of the transport's own
         timeout: Reply timeout for this request instead of the transport's own
         mac_device: MAC of the device the request is for, None for the controller
+        quiet: Log a failed attempt at debug level, for a request that may go
+            unanswered by design
 
     Returns:
         Decrypted JSON response
@@ -682,6 +693,7 @@ async def gree_get_response(
             max_attempts,
             timeout,
             mac_device=mac_device,
+            quiet=quiet,
         )
     except GreeConnectionError:
         raise
@@ -701,6 +713,7 @@ async def gree_get_response_pack(
     max_attempts: int | None = None,
     timeout: float | None = None,
     mac_device: str | None = None,
+    quiet: bool = False,
 ) -> dict[str, Any]:
     """Send a request to the device and return the decoded response pack.
 
@@ -710,6 +723,7 @@ async def gree_get_response_pack(
         cipher: Device cipher to encrypt and decrypt the JSON pack, if present
         transport: Transport to send the emssage throuhg
         mac_device: MAC of the device the request is for, None for the controller
+        quiet: Log a failed attempt at debug level, see gree_get_response
 
     Returns:
         Decrypted JSON pack response
@@ -724,6 +738,7 @@ async def gree_get_response_pack(
         max_attempts,
         timeout,
         mac_device=mac_device,
+        quiet=quiet,
     )
 
     pack: dict | None = data.get("pack", None)
@@ -1129,6 +1144,7 @@ async def gree_get_status(
     max_attempts: int | None = None,
     max_props: int | None = None,
     timeout: float | None = None,
+    quiet: bool = False,
 ) -> StatusResult:
     """Retrieve the current values of the requested device properties.
 
@@ -1208,6 +1224,7 @@ async def gree_get_status(
                 max_attempts,
                 timeout,
                 mac_device=mac_addr,
+                quiet=quiet,
             )
             res = gree_process_status_pack(result, batched_props)
             status.update(res.prop_values)

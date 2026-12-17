@@ -18,7 +18,7 @@ No Home Assistant imports here.
 | `device_api_client.py` | `DeviceApiClient`. Holds the transport and the controller MAC of one device. Binds through the transport and reads the key and cipher from it, so it does not keep its own. Runs the property queries. |
 | `device_state.py` | `DeviceState`. Raw values, pending values, info values, which props are polled. |
 | `helpers.py` | Encrypt and decrypt packs, temperature math, `TempOffsetResolver`, `redact_str`, `chunked`. |
-| `const.py` | Protocol constants: `MAX_PACK_SIZE`, `MIN_PACK_PROPS`, `STATUS_CANARY_PROP`, `PROBE_TIMEOUT`, `STATUS_CANARY_PROP_MAX_REQUESTS`, temperature and humidity ranges. |
+| `const.py` | Protocol constants: `MAX_PACK_SIZE`, `MIN_PACK_PROPS`, `STATUS_CANARY_PROP`, `PROBE_TIMEOUT`, `PROBE_TIMEOUT_LOCAL`, `STATUS_CANARY_PROP_MAX_REQUESTS`, temperature and humidity ranges. |
 | `errors.py` | Exceptions. `GreeConnectionError` means no answer. `GreeProtocolError` means a bad answer. `GreeBindingError` means the key exchange failed. |
 
 ## Home Assistant layer
@@ -73,7 +73,12 @@ reference counting rather than on the code saying what it means.
 4. `_remove_unsupported_props()`. Any prop the device did not return is removed from polling for the life of the object. If the device returned nothing at all, this raises `GreeProtocolError` instead, so setup fails and Home Assistant retries later. Where one value has several columns (the sensors, and the target temperature, its bit and the unit), it keeps one column per group and saves it on the device, which then reads and writes only that column. See [protocol.md](protocol.md#temperature). The compressor telemetry temperatures are only kept when they are not 0. The compressor frequency is kept when the unit answers it, also at 0, see [protocol.md](protocol.md#compressor-telemetry).
 5. `DeviceState.apply_capabilities()`, at the end of step 4. It records what the device answered as the detected set, then drops from the poll list every prop that is not in the capabilities. See [Detection and capabilities](#detection-and-capabilities).
 
+When step 2, 3 or 4 fails, the device unbinds again before the error is raised. The transport holds the device from step 1 on, and a transport only closes its connection when its last device is gone. Without the unbind, a failed setup left an MQTT client connected that nothing used (issue 686). A device that is bound when setup fails later has a coordinator, and Home Assistant shuts that coordinator down, which unbinds the device. Units that bind at the same time (issue 635) do not change this: setup waits for every unit before it raises, so a unit that did bind always has its coordinator.
+
 After that the coordinator calls `fetch_device_status()` every `scan_interval` seconds (default 60).
+
+`async_setup_entry` first makes every device and transport of the entry, then binds them. In an entry without an MQTT transport, the devices of different local controllers bind at the same time, so a slow or offline unit does not hold up the binds of the others (issue 635). The sub-units of one controller share one transport and one bind, so they bind one after another. In an entry with an MQTT transport every device binds one after another, because they share one MQTT connection and the token refresh. Either way the platforms are set up after the last bind, so an offline unit still makes the whole setup wait for its own retries. The coordinators keep the order of the entry.
+
 
 Entities are only created for props the device supports. A device with few features gets few entities. That is by design.
 
@@ -102,11 +107,14 @@ State lives in `DeviceState`, one per device.
 - `pending` is what we want to send next. `set()` writes here. Reads check `pending` first, then `held`, then `raw`.
 - `held` is what was sent in the last commands to a VRF sub-unit and is not confirmed by the gateway yet. A hold ends when the device reports the sent value, or after 8 s. See [protocol.md](protocol.md#stale-state-after-a-command).
 - `push_device_status()` sends the pending values in one command, moves them to `held`, and then refreshes `raw`.
+- When the command fails, `push_device_status()` drops the sent values from `pending` and raises. The entities then show what the unit reports, and the failed values do not ride along in the next command (issue 633). A value set while the command was on its way is newer, so it stays (`DeviceState.drop_pending()`).
+- One push runs at a time for each device. A push that starts while another one waits on the unit waits for it, and then sends only what is still pending. Without that, the second push copied the values of the first one, for example Quiet 2 during the Quiet fallback, and failed with them (PR 664).
 - `info` holds the `InfoProp` values as strings.
 - `unknown` holds columns the device sent that we do not know. They show up in diagnostics.
 - `supports(prop)` is true only if the prop is in `raw` and in the capability list. The beeper is never in `raw`, so it only needs the capability list.
 - `detects(prop)` is true if the device answered the prop at bind, whatever the capability list. The beeper is always detected.
 - `polled_properties` is the list that goes out on every poll. It only shrinks.
+- Push-only props (`_push_only_props`) are not polled, but are taken from a status the device sends on its own. `accept_pushed(prop)` moves a prop there from the poll list. They count as detected, and `apply_capabilities()` gates them like polled props. Only `ElcAll` uses this, on a unit that answers `ElcEn=1` over a transport that delivers pushes. See [protocol.md](protocol.md#energy-metering).
 
 ## Detection and capabilities
 
@@ -134,4 +142,4 @@ An entity is available when the last coordinator poll succeeded and the device c
 
 ## Recovery
 
-When a poll fails with `GreeConnectionError`, the coordinator runs `try_find_new_ip()`. That does a discovery broadcast, and if the device's MAC shows up with a new IP, the config entry is updated and the poll is retried once.
+When a poll fails with `GreeConnectionError`, the coordinator runs `try_find_new_ip()`. That does a discovery broadcast, and if the device's MAC shows up with a new IP, the config entry is updated and the poll is retried once. A failed command is retried the same way: `GreeCoordinator.push_device_status()` first calls `GreeDevice.requeue_failed_values()`, because the failed push dropped its values from `pending`.
