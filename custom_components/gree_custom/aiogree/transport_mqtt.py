@@ -146,6 +146,7 @@ class GreeMqttTransport(GreeBaseTransport):
             return
 
         await self._open_link()
+        self._link_up = True
         self._connected = True
 
         _LOGGER.debug("Connected to MQTT broker %s:%d", self._region.value, self._port)
@@ -172,7 +173,6 @@ class GreeMqttTransport(GreeBaseTransport):
 
         await client.__aenter__()  # pylint: disable=unnecessary-dunder-call
         self._client = client
-        self._link_up = True
 
         # Create receiving task
         self._receive_task = asyncio.create_task(self._receive_loop(client))
@@ -293,15 +293,21 @@ class GreeMqttTransport(GreeBaseTransport):
                 self._reconnect_task = None
 
     async def _reopen_link(self) -> None:
-        """Open a new link and follow the topics of every controller again."""
+        """Open a new link and follow the topics of every controller again.
+
+        The link counts as up only after the subscribes. A request before
+        that would get no response, because the new session has no topics.
+        """
         await self._open_link()
         for mac_controller in list(self.connections):
             await self._follow_topics(mac_controller)
 
         # The new link may break again before this point. Its receive loop
-        # then only marked it as down, because the reconnect still runs.
-        if not self._link_up:
+        # then ended and cleared the task, but no new reconnect started.
+        if self._receive_task is None:
             raise GreeConnectionError("MQTT connection lost again")
+
+        self._link_up = True
 
     @override
     async def _subscribe(self, mac_controller: str) -> None:

@@ -1283,3 +1283,36 @@ async def test_a_link_that_breaks_while_it_subscribes_again_reconnects(
         and "Lost the connection" in record.getMessage()
     ]
     assert len(lost) == 1
+
+
+@pytest.mark.usefixtures("fast_reconnect")
+async def test_a_request_before_the_topics_are_followed_again_is_refused(
+    transport: GreeMqttTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its response would get lost, so it must not wait the whole timeout."""
+    await add(transport)
+    subscribed = asyncio.Event()
+    go_on = asyncio.Event()
+
+    class SlowClient(FakeMqttClient):
+        """Holds the first subscribe after the outage."""
+
+        @override
+        async def subscribe(self, topic: str, qos: int = 0) -> None:
+            subscribed.set()
+            await go_on.wait()
+            await super().subscribe(topic, qos)
+
+    monkeypatch.setattr(transport_mqtt.aiomqtt, "Client", SlowClient)
+    broker().drop()
+    await asyncio.wait_for(subscribed.wait(), timeout=1)
+
+    with pytest.raises(GreeConnectionError):
+        await asyncio.wait_for(transport.request(MAC, '{"t":"status"}'), timeout=0.1)
+
+    go_on.set()
+    await settle()
+    task = asyncio.ensure_future(transport.request(MAC, '{"t":"status"}'))
+    await settle()
+    broker().deliver(f"response/{MAC}", '{"t":"dat"}')
+    assert await task == '{"t":"dat"}'
